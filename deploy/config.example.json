@@ -1,0 +1,28 @@
+{
+  "socket_path": "/run/ota-device/otad.sock",
+  "state_file": "/run/ota-device/state.json",
+  "data_dir": "/var/lib/containers/ota",
+  "version_file": "/etc/ota-version",
+  "rauc_system_conf": "/etc/rauc/system.conf",
+  "auto_poll": {
+    "enabled": false,
+    "boot_delay_sec": 300,
+    "interval_sec": 900,
+    "manifest_url": "https://example.invalid/ota/stable/latest.json"
+  },
+  "install": {
+    "prefer_streaming": true,
+    "nbd_probe_paths": ["/sys/module/nbd", "/dev/nbd0"],
+    "timeout_sec": 1800,
+    "download_timeout_sec": 1200,
+    "pre_reboot_cmd": ""
+  },
+  "selfcheck": {
+    "retry_max": 3,
+    "retry_wait_sec": 30,
+    "checks": [
+      {"name": "inet", "cmd": "ping -c2 -W3 223.5.5.5"},
+      {"name": "dns",  "cmd": "ping -c2 -W3 www.baidu.com"}
+    ]
+  }
+}

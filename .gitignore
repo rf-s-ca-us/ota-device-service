@@ -1,0 +1,8 @@
+# Build artifacts
+/bin/
+/otad
+/otactl
+*.test
+*.out
+coverage.txt
+.DS_Store
