@@ -423,6 +423,7 @@ func (e *Engine) Status(ctx context.Context) StatusResponse {
 	e.mu.RUnlock()
 
 	raucSt, _ := sys.QueryRaucStatus(ctx, e.runner)
+	sys.EnrichRaucStatusFromCentral(&raucSt, e.cfg.DataDir)
 	compat := raucSt.Compatible
 	if compat == "" {
 		compat = sys.ReadSystemCompatible(e.cfg.RaucSystemConf)

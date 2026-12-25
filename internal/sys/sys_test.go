@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -67,6 +68,41 @@ func TestParseRaucStatusJSON(t *testing.T) {
 	}
 	if len(st.Slots) != 2 {
 		t.Fatalf("expected 2 rootfs slots, got %d", len(st.Slots))
+	}
+}
+
+func TestEnrichRaucStatusFromCentral(t *testing.T) {
+	dir := t.TempDir()
+	centralDir := filepath.Join(dir, "rauc-data")
+	if err := os.MkdirAll(centralDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	centralContent := `
+[slot.rootfs.0]
+bundle.version=114-d232a803-v1.0
+installed.timestamp=2026-12-12T05:17:51Z
+
+[slot.rootfs.1]
+bundle.version=122-f8b8ccff
+installed.timestamp=2026-12-25T09:23:41Z
+`
+	if err := os.WriteFile(filepath.Join(centralDir, "central.raucs"), []byte(centralContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st := RaucStatus{
+		BootedSlot: "B",
+		Slots: map[string]SlotInfo{
+			"A": {Name: "rootfs.0", BootName: "A"},
+			"B": {Name: "rootfs.1", BootName: "B"},
+		},
+	}
+	EnrichRaucStatusFromCentral(&st, dir)
+	if st.RunningVer != "122-f8b8ccff" {
+		t.Fatalf("expected RunningVer=122-f8b8ccff, got %q", st.RunningVer)
+	}
+	if st.Slots["A"].BundleVersion != "114-d232a803-v1.0" || st.Slots["B"].InstalledTS != "2026-12-25T09:23:41Z" {
+		t.Fatalf("unexpected enriched slots: %+v", st.Slots)
 	}
 }
 

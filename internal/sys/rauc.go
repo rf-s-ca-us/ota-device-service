@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -93,6 +94,67 @@ func ParseRaucStatusJSON(raw string) (RaucStatus, error) {
 		res.NextBootSlot = res.BootedSlot
 	}
 	return res, nil
+}
+
+// ParseCentralRaucStatus parses RAUC's central.raucs INI-style file into
+// slot section -> key -> value (e.g. "slot.rootfs.0" -> {"bundle.version": "..."}).
+func ParseCentralRaucStatus(raw string) map[string]map[string]string {
+	out := make(map[string]map[string]string)
+	var cur string
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			cur = strings.TrimSpace(line[1 : len(line)-1])
+			if _, ok := out[cur]; !ok {
+				out[cur] = make(map[string]string)
+			}
+			continue
+		}
+		if cur == "" {
+			continue
+		}
+		if idx := strings.IndexByte(line, '='); idx > 0 {
+			k := strings.TrimSpace(line[:idx])
+			v := strings.TrimSpace(line[idx+1:])
+			out[cur][k] = v
+		}
+	}
+	return out
+}
+
+// EnrichRaucStatusFromCentral fills missing BundleVersion / InstalledTS / RunningVer
+// from RAUC's persistent central.raucs (used by RAUC 1.15+ data-directory mode).
+func EnrichRaucStatusFromCentral(st *RaucStatus, dataDir string) {
+	if st == nil || dataDir == "" {
+		return
+	}
+	raw, err := os.ReadFile(filepath.Join(dataDir, "rauc-data", "central.raucs"))
+	if err != nil {
+		return
+	}
+	central := ParseCentralRaucStatus(string(raw))
+	for bn, slot := range st.Slots {
+		sec := central["slot."+slot.Name]
+		if sec == nil {
+			sec = central[slot.Name]
+		}
+		if sec == nil {
+			continue
+		}
+		if slot.BundleVersion == "" && sec["bundle.version"] != "" {
+			slot.BundleVersion = sec["bundle.version"]
+		}
+		if slot.InstalledTS == "" && sec["installed.timestamp"] != "" {
+			slot.InstalledTS = sec["installed.timestamp"]
+		}
+		st.Slots[bn] = slot
+		if bn == st.BootedSlot && st.RunningVer == "" && slot.BundleVersion != "" {
+			st.RunningVer = slot.BundleVersion
+		}
+	}
 }
 
 // QueryRaucStatus runs `rauc status --output-format=json` and parses it.
