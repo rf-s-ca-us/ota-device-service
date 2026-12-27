@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -320,5 +321,108 @@ func TestTriggerPollGuardsDowngradeAndBlacklist(t *testing.T) {
 	res, err = eng.TriggerPoll(ctx)
 	if err != nil || res.Action != "skipped" {
 		t.Fatalf("expected blacklisted skipped, got res=%+v err=%v", res, err)
+	}
+}
+
+func TestLoggingGoesToWritersNotOtadLog(t *testing.T) {
+	cfg := testConfig(t)
+	localBundle := filepath.Join(t.TempDir(), "bad.raucb")
+	_ = os.WriteFile(localBundle, []byte("bad"), 0o644)
+
+	fr := newFakeRunner()
+	fr.failInstall = true
+
+	var outBuf, errBuf bytes.Buffer
+	prefix := true
+	eng := New(cfg, Options{
+		Runner:       fr,
+		SleepFn:      noSleep,
+		LogOut:       &outBuf,
+		LogErr:       &errBuf,
+		SyslogPrefix: &prefix,
+	})
+	ctx := context.Background()
+	eng.Start(ctx)
+	_ = eng.WaitBootReady(ctx)
+
+	job, err := eng.StartInstall(ctx, InstallRequest{Target: localBundle, Reboot: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.Wait()
+
+	if _, err := os.Stat(filepath.Join(cfg.DataDir, "otad.log")); !os.IsNotExist(err) {
+		t.Fatalf("otad.log must not be created, stat err=%v", err)
+	}
+	if !strings.Contains(outBuf.String(), "<6>[INFO] ["+job.ID+"]") {
+		t.Fatalf("expected INFO log on LogOut with job id %s, got: %q", job.ID, outBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "<3>[ERROR] ["+job.ID+"] FAILED:") {
+		t.Fatalf("expected ERROR log on LogErr with job id %s, got: %q", job.ID, errBuf.String())
+	}
+}
+
+func TestBootSelfCheckFailureRunsOnRollbackCmdBeforeReboot(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.SelfCheck.OnRollbackCmd = "diagctl capture --trigger ota-rollback"
+	cfg.SelfCheck.OnRollbackTimeoutSec = 5
+
+	fr := newFakeRunner()
+	fr.env["upgrade_available"] = "1"
+	fr.failCheck = "check_dns"
+
+	var errBuf bytes.Buffer
+	eng := New(cfg, Options{Runner: fr, SleepFn: noSleep, LogOut: &bytes.Buffer{}, LogErr: &errBuf})
+	ctx := context.Background()
+	eng.Start(ctx)
+	if err := eng.WaitBootReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	hookIdx, rebootIdx := -1, -1
+	for i, c := range fr.calls {
+		if c == "/bin/sh -c diagctl capture --trigger ota-rollback" && hookIdx == -1 {
+			hookIdx = i
+		}
+		if c == "systemctl reboot" && rebootIdx == -1 {
+			rebootIdx = i
+		}
+	}
+	if hookIdx == -1 {
+		t.Fatalf("expected on_rollback_cmd to run, calls=%v", fr.calls)
+	}
+	if rebootIdx == -1 || hookIdx >= rebootIdx {
+		t.Fatalf("expected on_rollback_cmd before reboot (hookIdx=%d rebootIdx=%d), calls=%v", hookIdx, rebootIdx, fr.calls)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.DataDir, "otad.log")); !os.IsNotExist(err) {
+		t.Fatalf("otad.log must not be created during selfcheck rollback")
+	}
+}
+
+func TestBootSelfCheckFailureContinuesRebootWhenOnRollbackCmdFails(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.SelfCheck.OnRollbackCmd = "failing_diag_hook"
+	cfg.SelfCheck.OnRollbackTimeoutSec = 5
+
+	fr := newFakeRunner()
+	fr.env["upgrade_available"] = "1"
+	fr.failCheck = "failing_diag_hook"
+	cfg.SelfCheck.Checks = []config.CheckItem{{Name: "dns", Cmd: "failing_diag_hook_check"}}
+
+	var errBuf bytes.Buffer
+	eng := New(cfg, Options{Runner: fr, SleepFn: noSleep, LogOut: &bytes.Buffer{}, LogErr: &errBuf})
+	ctx := context.Background()
+	eng.Start(ctx)
+	if err := eng.WaitBootReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !fr.hasCallPrefix("/bin/sh -c failing_diag_hook") {
+		t.Fatalf("expected rollback hook attempted, calls=%v", fr.calls)
+	}
+	if !fr.hasCallPrefix("systemctl reboot") {
+		t.Fatalf("expected reboot to continue despite failing rollback hook, calls=%v", fr.calls)
+	}
+	if !strings.Contains(errBuf.String(), "on_rollback_cmd failed (continuing rollback)") {
+		t.Fatalf("expected warning about hook failure, got: %q", errBuf.String())
 	}
 }

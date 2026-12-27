@@ -47,4 +47,26 @@ func TestLoadMergesOverrides(t *testing.T) {
 	if cfg.SocketPath != "/run/ota-device/otad.sock" {
 		t.Fatalf("default socket_path lost: %s", cfg.SocketPath)
 	}
+	if cfg.SelfCheck.OnRollbackTimeoutSec != 15 {
+		t.Fatalf("expected default on_rollback_timeout_sec=15, got %d", cfg.SelfCheck.OnRollbackTimeoutSec)
+	}
+}
+
+func TestLoadParsesOnRollbackCmdAndDefaultsTimeout(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "config.json")
+	body := `{"selfcheck": {"on_rollback_cmd": "diagctl capture --trigger ota-rollback"}}`
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(p, false)
+	if err != nil {
+		t.Fatalf("load failed: %v", err)
+	}
+	if cfg.SelfCheck.OnRollbackCmd != "diagctl capture --trigger ota-rollback" {
+		t.Fatalf("unexpected on_rollback_cmd: %q", cfg.SelfCheck.OnRollbackCmd)
+	}
+	if cfg.SelfCheck.OnRollbackTimeoutSec != 15 {
+		t.Fatalf("expected default on_rollback_timeout_sec=15, got %d", cfg.SelfCheck.OnRollbackTimeoutSec)
+	}
 }

@@ -35,9 +35,11 @@ type CheckItem struct {
 
 // SelfCheckConfig controls post-upgrade boot verification.
 type SelfCheckConfig struct {
-	RetryMax     int         `json:"retry_max"`
-	RetryWaitSec int         `json:"retry_wait_sec"`
-	Checks       []CheckItem `json:"checks"`
+	RetryMax             int         `json:"retry_max"`
+	RetryWaitSec         int         `json:"retry_wait_sec"`
+	OnRollbackCmd        string      `json:"on_rollback_cmd,omitempty"`
+	OnRollbackTimeoutSec int         `json:"on_rollback_timeout_sec,omitempty"`
+	Checks               []CheckItem `json:"checks"`
 }
 
 // Config is the hardware-agnostic runtime configuration injected per board.
@@ -72,8 +74,9 @@ func Default() Config {
 			DownloadSec:     1200,
 		},
 		SelfCheck: SelfCheckConfig{
-			RetryMax:     3,
-			RetryWaitSec: 30,
+			RetryMax:             3,
+			RetryWaitSec:         30,
+			OnRollbackTimeoutSec: 15,
 		},
 	}
 }
@@ -131,13 +134,12 @@ func (c *Config) Validate() error {
 	if c.SelfCheck.RetryWaitSec < 0 {
 		c.SelfCheck.RetryWaitSec = 0
 	}
+	if c.SelfCheck.OnRollbackTimeoutSec <= 0 {
+		c.SelfCheck.OnRollbackTimeoutSec = 15
+	}
 	return nil
 }
 
 func (c Config) FailedVersionsPath() string {
 	return filepath.Join(c.DataDir, "failed-versions")
-}
-
-func (c Config) LogFilePath() string {
-	return filepath.Join(c.DataDir, "otad.log")
 }

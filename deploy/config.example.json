@@ -20,6 +20,8 @@
   "selfcheck": {
     "retry_max": 3,
     "retry_wait_sec": 30,
+    "on_rollback_cmd": "",
+    "on_rollback_timeout_sec": 15,
     "checks": [
       {"name": "inet", "cmd": "ping -c2 -W3 223.5.5.5"},
       {"name": "dns",  "cmd": "ping -c2 -W3 www.baidu.com"}

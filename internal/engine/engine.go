@@ -149,14 +149,22 @@ type Engine struct {
 
 	bootDone chan struct{}
 	wg       sync.WaitGroup
+
+	logMu        sync.Mutex
+	logOut       io.Writer
+	logErr       io.Writer
+	syslogPrefix bool
 }
 
 // Options allows tests to inject deterministic hooks.
 type Options struct {
-	Runner     sys.Runner
-	HTTPClient *http.Client
-	NowFn      func() time.Time
-	SleepFn    func(ctx context.Context, d time.Duration) bool
+	Runner       sys.Runner
+	HTTPClient   *http.Client
+	NowFn        func() time.Time
+	SleepFn      func(ctx context.Context, d time.Duration) bool
+	LogOut       io.Writer
+	LogErr       io.Writer
+	SyslogPrefix *bool
 }
 
 func New(cfg config.Config, opts Options) *Engine {
@@ -188,15 +196,30 @@ func New(cfg config.Config, opts Options) *Engine {
 			}
 		}
 	}
+	logOut := opts.LogOut
+	if logOut == nil {
+		logOut = os.Stdout
+	}
+	logErr := opts.LogErr
+	if logErr == nil {
+		logErr = os.Stderr
+	}
+	syslogPrefix := os.Getenv("JOURNAL_STREAM") != ""
+	if opts.SyslogPrefix != nil {
+		syslogPrefix = *opts.SyslogPrefix
+	}
 	return &Engine{
-		cfg:        cfg,
-		runner:     runner,
-		httpClient: client,
-		nowFn:      nowFn,
-		sleepFn:    sleepFn,
-		fsmState:   StateBootCheck,
-		jobs:       make(map[string]*Job),
-		bootDone:   make(chan struct{}),
+		cfg:          cfg,
+		runner:       runner,
+		httpClient:   client,
+		nowFn:        nowFn,
+		sleepFn:      sleepFn,
+		fsmState:     StateBootCheck,
+		jobs:         make(map[string]*Job),
+		bootDone:     make(chan struct{}),
+		logOut:       logOut,
+		logErr:       logErr,
+		syslogPrefix: syslogPrefix,
 	}
 }
 
@@ -230,15 +253,28 @@ func (e *Engine) Wait() {
 	e.wg.Wait()
 }
 
-func (e *Engine) logPersistent(msg string) {
-	ts := e.nowFn().Format("2006-01-02 15:04:05")
-	line := fmt.Sprintf("%s %s\n", ts, msg)
-	_ = os.MkdirAll(e.cfg.DataDir, 0o755)
-	f, err := os.OpenFile(e.cfg.LogFilePath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err == nil {
-		_, _ = f.WriteString(line)
-		_ = f.Close()
+func (e *Engine) logEvent(level, msg string) {
+	w := e.logOut
+	prio := "<6>"
+	switch level {
+	case "WARN":
+		w = e.logErr
+		prio = "<4>"
+	case "ERROR":
+		w = e.logErr
+		prio = "<3>"
+	default:
+		level = "INFO"
 	}
+	var line string
+	if e.syslogPrefix {
+		line = fmt.Sprintf("%s[%s] %s\n", prio, level, msg)
+	} else {
+		line = fmt.Sprintf("[%s] %s\n", level, msg)
+	}
+	e.logMu.Lock()
+	_, _ = io.WriteString(w, line)
+	e.logMu.Unlock()
 }
 
 func (e *Engine) writeDisplay(snap state.DisplaySnapshot) {
@@ -265,7 +301,11 @@ func (e *Engine) recordJobLocked(j *Job) {
 }
 
 func (e *Engine) appendJobLog(j *Job, msg string) {
-	e.logPersistent(fmt.Sprintf("[%s] %s", j.ID, msg))
+	e.appendJobLogLevel(j, "INFO", msg)
+}
+
+func (e *Engine) appendJobLogLevel(j *Job, level, msg string) {
+	e.logEvent(level, fmt.Sprintf("[%s] %s", j.ID, msg))
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	line := fmt.Sprintf("%s %s", e.nowFn().Format("15:04:05"), msg)
@@ -312,7 +352,20 @@ func (e *Engine) runBootSequence(ctx context.Context) {
 			}
 			curVer := sys.ReadTextFile(e.cfg.VersionFile)
 			_ = sys.AppendFailedVersion(e.cfg.FailedVersionsPath(), curVer)
-			e.appendJobLog(job, fmt.Sprintf("self-check [%s] failed permanently; recorded %q in failed-versions and rebooting for U-Boot rollback", chk.Name, curVer))
+			e.appendJobLogLevel(job, "ERROR", fmt.Sprintf("self-check [%s] failed permanently; recorded %q in failed-versions and rebooting for U-Boot rollback", chk.Name, curVer))
+			if hookCmd := strings.TrimSpace(e.cfg.SelfCheck.OnRollbackCmd); hookCmd != "" {
+				timeoutSec := e.cfg.SelfCheck.OnRollbackTimeoutSec
+				if timeoutSec <= 0 {
+					timeoutSec = 15
+				}
+				e.appendJobLogLevel(job, "WARN", fmt.Sprintf("running on_rollback_cmd (timeout %ds): %s", timeoutSec, hookCmd))
+				hookCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
+				_, stderr, hookErr := e.runner.Run(hookCtx, "/bin/sh", "-c", hookCmd)
+				cancel()
+				if hookErr != nil {
+					e.appendJobLogLevel(job, "WARN", fmt.Sprintf("on_rollback_cmd failed (continuing rollback): %v (%s)", hookErr, strings.TrimSpace(stderr)))
+				}
+			}
 			e.mu.Lock()
 			job.State = JobFailed
 			job.Error = fmt.Sprintf("self-check [%s] failed", chk.Name)
@@ -336,12 +389,12 @@ func (e *Engine) runBootSequence(ctx context.Context) {
 
 	// All checks passed -> mark-good and clear upgrade_available.
 	if _, stderr, err := e.runner.Run(ctx, "rauc", "status", "mark-good"); err != nil {
-		e.appendJobLog(job, fmt.Sprintf("rauc status mark-good failed: %v (%s)", err, strings.TrimSpace(stderr)))
+		e.appendJobLogLevel(job, "ERROR", fmt.Sprintf("rauc status mark-good failed: %v (%s)", err, strings.TrimSpace(stderr)))
 		e.finishJobToIdle(job, JobFailed, fmt.Sprintf("mark-good failed: %v", err), 1)
 		return
 	}
 	if err := sys.SetEnvValue(ctx, e.runner, "upgrade_available", "0"); err != nil {
-		e.appendJobLog(job, fmt.Sprintf("fw_setenv upgrade_available 0 failed: %v", err))
+		e.appendJobLogLevel(job, "ERROR", fmt.Sprintf("fw_setenv upgrade_available 0 failed: %v", err))
 		e.finishJobToIdle(job, JobFailed, err.Error(), 1)
 		return
 	}
@@ -366,7 +419,7 @@ func (e *Engine) runSingleCheck(ctx context.Context, job *Job, chk config.CheckI
 			e.appendJobLog(job, fmt.Sprintf("self-check [%s] passed (attempt %d/%d)", chk.Name, attempt, maxTry))
 			return true
 		}
-		e.appendJobLog(job, fmt.Sprintf("self-check [%s] failed (attempt %d/%d)", chk.Name, attempt, maxTry))
+		e.appendJobLogLevel(job, "WARN", fmt.Sprintf("self-check [%s] failed (attempt %d/%d)", chk.Name, attempt, maxTry))
 		if attempt < maxTry {
 			if !e.sleepFn(ctx, wait) {
 				return false
@@ -575,7 +628,7 @@ func (e *Engine) executeInstall(ctx context.Context, job *Job, req InstallReques
 			if err := e.runRaucInstall(ctx, job, req.Target); err == nil {
 				installed = true
 			} else {
-				e.appendJobLog(job, fmt.Sprintf("streaming install failed (%v), falling back to local download", err))
+				e.appendJobLogLevel(job, "WARN", fmt.Sprintf("streaming install failed (%v), falling back to local download", err))
 			}
 		} else {
 			e.appendJobLog(job, "streaming disabled or NBD unavailable, downloading bundle locally")
@@ -709,7 +762,7 @@ func (e *Engine) updateJobProgress(job *Job, stage string, pct, step int, msg st
 }
 
 func (e *Engine) failInstall(job *Job, errMsg string) {
-	e.appendJobLog(job, "FAILED: "+errMsg)
+	e.appendJobLogLevel(job, "ERROR", "FAILED: "+errMsg)
 	e.writeDisplay(state.DisplaySnapshot{
 		State:      "failed",
 		FSMState:   StateIdle,
@@ -854,7 +907,7 @@ func (e *Engine) StartSwitchSlot(ctx context.Context, req SwitchSlotRequest) (*J
 		defer cancel()
 		e.appendJobLog(job, fmt.Sprintf("rauc status mark-active %s", slotName))
 		if _, stderr, err := e.runner.Run(runCtx, "rauc", "status", "mark-active", slotName); err != nil {
-			e.appendJobLog(job, fmt.Sprintf("mark-active failed: %v (%s)", err, strings.TrimSpace(stderr)))
+			e.appendJobLogLevel(job, "ERROR", fmt.Sprintf("mark-active failed: %v (%s)", err, strings.TrimSpace(stderr)))
 			e.finishJobToIdle(job, JobFailed, fmt.Sprintf("mark-active failed: %v", err), 1)
 			return
 		}
